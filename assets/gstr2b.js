@@ -1,102 +1,35 @@
-/* GSTR-2B matcher (gstr2b.niveshsahayak.in): the user opens the GSTR-2B JSON or Excel downloaded from the GST portal; it stays in
-   the browser and is compared with the purchase bills saved in the data home (NSBiz purchase bills and returns).
-   Result: matched, amount or date differs, number differs (same supplier and amount), in 2B but not in your books, in your books
-   but not in 2B, ITC not available in 2B, and suppliers with nothing in 2B. The 2B file is read by field names, not fixed positions,
-   so small format changes on the portal do not break it. Purchase register download in the layout of the portal's Matching Offline
-   Tool v2.9 template (PurchaseRegister_Template_v2.4: GSTIN C1, year E1, period E2, headers row 5, data from row 6). Screen words: NS.t('g2.*'). */
+/* GSTR-2B matcher (gstr2b.niveshsahayak.in), a two-file tool: (1) the GSTR-2B JSON or Excel from the GST portal, one month or many;
+   (2) the purchase register from any software (Excel / CSV export of Tally, Busy, Marg, own sheet; Tally Day Book XML; the portal's
+   Matching Offline Tool template) or, when the person keeps books in NSBiz, the purchase bills saved in the data home. Both stay in
+   the browser; nothing is saved unless the person presses "Save these bills to NSBiz". The working is in g2core.js (NSG2): the file
+   readers, the match (ok / diff / numdiff / only2b / onlybooks / noitc / nofile), supplier follow-up messages and the combined report.
+   Also: Purchase register for the portal's Matching Offline Tool, the GSTR-2 template and IMS suggestions (from the same bills), and
+   Form GSTR-2B's summary. Screen words: NS.t('g2.*'). */
 (function () {
   'use strict';
-  var $ = NS.$, $$ = NS.$$, esc = NS.esc, num = NS.num, r2 = NS.r2, t = NS.t, money = NS.money, B = window.NSBooks;
+  var $ = NS.$, $$ = NS.$$, esc = NS.esc, num = NS.num, r2 = NS.r2, t = NS.t, money = NS.money, B = window.NSBooks, C = window.NSG2;
   var root = $('#g2');
-  if (!root) return;
-  var SHEETJS = ['/assets/vendor/xlsx-0.20.3.full.min.js', ''];   /* reads the portal's 2B Excel (ExcelJS 4.4.0 has unfixed 2026 flaws when reading files) */
+  if (!root || !C) return;
+  var SHEETJS = ['/assets/vendor/xlsx-0.20.3.full.min.js', ''];   /* reads the portal's 2B Excel and the registers (.xlsx, .xls) */
   var XLSX_JS = ['https://cdnjs.cloudflare.com/ajax/libs/exceljs/4.4.0/exceljs.min.js', 'sha384-Pqp51FUN2/qzfxZxBCtF0stpc9ONI6MYZpVqmo8m20SoaQCzf+arZvACkLkirlPz'];
   var MONF = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
   function key(s) { return String(s || '').trim().toLowerCase().replace(/\s+/g, ' '); }
-  function nkey(no) { return String(no || '').toUpperCase().replace(/[^A-Z0-9]/g, '').replace(/^0+/, ''); }
+  var nkey = C.nkey;
   function g15(g) { return String(g || '').trim().toUpperCase(); }
-  /* dates in 2B: dd-mm-yyyy, dd/mm/yyyy, dd-Mon-yyyy or Excel dates */
-  var MS = { jan: 1, feb: 2, mar: 3, apr: 4, may: 5, jun: 6, jul: 7, aug: 8, sep: 9, oct: 10, nov: 11, dec: 12 };
-  function iso(v) {
-    if (v instanceof Date) return v.toISOString().slice(0, 10);
-    var s = String(v || '').trim(), m = s.match(/^(\d{1,2})[-\/.](\d{1,2}|[A-Za-z]{3})[-\/.](\d{2,4})$/);
-    if (m) { var mo = isNaN(+m[2]) ? MS[m[2].toLowerCase()] : +m[2], y = +m[3] < 100 ? 2000 + +m[3] : +m[3]; return y + '-' + ('0' + mo).slice(-2) + '-' + ('0' + m[1]).slice(-2); }
-    return /^\d{4}-\d{2}-\d{2}/.test(s) ? s.slice(0, 10) : '';
-  }
   function show(isoD) { return isoD ? NS.fmtDate(isoD) : ''; }
+  var SHOW = 200;   /* rows drawn per list at first; "Show all" draws the rest */
 
-  var DOCS = [], BIZ = [], TWOB = null, R = null;
-
-  /* ---------- reading GSTR-2B ---------- */
-  function sumItems(x, f) { return (x.items || x.itms || []).reduce(function (a, i) { var d = i.itm_det || i; return a + num(d[f]); }, 0); }
-  function money5(x) {
-    var o = {};
-    ['txval', 'igst', 'cgst', 'sgst', 'cess'].forEach(function (f) { o[f] = x[f] != null ? num(x[f]) : r2(sumItems(x, f) || sumItems(x, { txval: 'txval', igst: 'iamt', cgst: 'camt', sgst: 'samt', cess: 'csamt' }[f])); });
-    return o;
-  }
-  function fromJson(j) {
-    var out = { gstin: '', period: '', rows: [] };
-    (function walk(o, path) {
-      if (!o || typeof o !== 'object') return;
-      if (Array.isArray(o)) { o.forEach(function (x) { walk(x, path); }); return; }
-      if (o.gstin && !out.gstin && typeof o.gstin === 'string') out.gstin = o.gstin;
-      if (o.rtnprd && !out.period) out.period = String(o.rtnprd);
-      if (o.ctin && (o.inv || o.nt)) {
-        var sec = /b2ba|cdnra/i.test(path) ? 'amend' : /isd/i.test(path) ? 'isd' : '';
-        (o.inv || []).forEach(function (v) { out.rows.push(row(o, v, 'inv', v.inum, v.typ, sec)); });
-        (o.nt || []).forEach(function (v) { out.rows.push(row(o, v, v.typ === 'D' || v.ntty === 'D' ? 'dn' : 'cn', v.ntnum || v.nt_num, v.suptyp || v.typ, sec)); });
-        return;
-      }
-      Object.keys(o).forEach(function (k) { if (k !== 'itcsumm' && k !== 'cpsumm') walk(o[k], path + '/' + k); });
-    })(j, '');
-    return out;
-  }
-  function row(s, v, kind, no, typ, sec) {
-    var m = money5(v);
-    return { gstin: g15(s.ctin), name: s.trdnm || s.lglnm || '', kind: kind, no: String(no || ''), date: iso(v.dt || v.idt || v.ntdt), value: num(v.val), txv: m.txval, igst: m.igst, cgst: m.cgst, sgst: m.sgst, cess: m.cess,
-      itc: String(v.itcavl || 'Y').toUpperCase() !== 'N', rsn: v.rsn || '', rev: String(v.rev || 'N').toUpperCase() === 'Y', filed: s.supfildt || '', sprd: s.supprd || '', sec: sec };
-  }
-  var COLS = [['gstin', /gstin of (the )?supplier/i], ['name', /trade.*legal|legal.*name|trade name/i], ['no', /(invoice|note|document) (number|no)/i], ['ntype', /note type/i],
-    ['date', /(invoice|note|document) date/i], ['value', /(invoice|note|document) value/i], ['txv', /taxable value/i], ['igst', /integrated/i], ['cgst', /central/i], ['sgst', /state/i], ['cess', /^cess/i],
-    ['itc', /itc avail/i], ['rsn', /reason/i], ['rev', /reverse charge/i]];
-  /* an Excel date number (days since 30 Dec 1899) as yyyy-mm-dd, worked out in UTC so no time zone moves the day */
-  function xlDate(v) { return typeof v === 'number' && v > 20000 && v < 80000 ? new Date(Date.UTC(1899, 11, 30) + Math.round(v) * 86400000).toISOString().slice(0, 10) : v; }
-  function fromSheets(sheets) {   /* sheets: [{ name, rows: [[cell, ...], ...] }] (rows from row 1, cells from column 1) */
-    var out = { gstin: '', period: '', rows: [] };
-    sheets.forEach(function (sh) {
-      var name = String(sh.name).toUpperCase().replace(/\s/g, ''), rows = sh.rows, txt = function (c) { return String(c == null ? '' : c).replace(/\s+/g, ' '); };
-      var sec = /^B2B$/.test(name) ? 'inv' : /^B2B-CDNR$|^CDNR$/.test(name) ? 'note' : /^B2BA$|CDNRA/.test(name) ? 'amend' : '';
-      if (!out.gstin) rows.slice(0, 11).forEach(function (r) { (r || []).forEach(function (c) { var m = String(c || '').match(/\b\d{2}[A-Z]{5}\d{4}[A-Z][A-Z0-9]Z[A-Z0-9]\b/); if (m && !out.gstin) out.gstin = m[0]; }); });
-      if (!sec) return;
-      var hr = -1, map = {};
-      for (var i = 0; i < Math.min(12, rows.length) && hr < 0; i++) if ((rows[i] || []).some(function (c) { return /gstin of (the )?supplier/i.test(txt(c)); })) hr = i;
-      if (hr < 0) return;
-      [hr, hr + 1].forEach(function (rn) {
-        (rows[rn] || []).forEach(function (c, col) { if (c === '' || c == null) return; COLS.forEach(function (k) { if (map[k[0]] == null && k[1].test(txt(c))) map[k[0]] = col; }); });
-      });
-      if (map.gstin == null || map.no == null) return;
-      rows.slice(hr + 2).forEach(function (r) {
-        r = r || [];
-        var v = function (k) { var c = map[k] != null ? r[map[k]] : ''; return c == null ? '' : c; };
-        var g = g15(v('gstin'));
-        if (!/^\d{2}[A-Z0-9]{13}$/.test(g)) return;
-        var nt = String(v('ntype') || '').toLowerCase();
-        out.rows.push({ gstin: g, name: String(v('name') || ''), kind: sec === 'note' || nt ? (/debit/.test(nt) ? 'dn' : 'cn') : 'inv', no: String(v('no') || ''), date: iso(xlDate(v('date'))), value: num(v('value')),
-          txv: num(v('txv')), igst: num(v('igst')), cgst: num(v('cgst')), sgst: num(v('sgst')), cess: num(v('cess')), itc: !/^n/i.test(String(v('itc') || 'Yes')), rsn: String(v('rsn') || ''),
-          rev: /^y/i.test(String(v('rev') || 'No')), filed: '', sprd: '', sec: sec === 'amend' ? 'amend' : '' });
-      });
-    });
-    return out;
-  }
-  function fromExcel(buf) {
-    return NS.loadJs(SHEETJS[0], SHEETJS[1]).then(function () {
-      var X = window.XLSX, wb = X.read(new Uint8Array(buf), { type: 'array' });
-      return fromSheets(wb.SheetNames.map(function (n) { return { name: n, rows: X.utils.sheet_to_json(wb.Sheets[n], { header: 1, raw: true, defval: '' }) }; }));
-    });
+  var DOCS = [], BIZ = [], PARTIES = [], TWOB = null, R = null;
+  var ST = { files: [], reg: null, regName: '', regBook: null, src: 'file', more: {}, sample: false, force: {} };   /* files: [{ name, data }] of 2B */
+  var LAY = null;   /* remembered register layouts: data home meta 'g2layouts' { sig: { row, map, at } } */
+  function layouts() {   /* never wait long for the data home: without it the headings alone are used */
+    if (LAY) return Promise.resolve(LAY);
+    var got = NSStore.meta('g2layouts').then(function (m) { LAY = m && typeof m === 'object' ? m : {}; return LAY; }, function () { LAY = {}; return LAY; });
+    return Promise.race([got, new Promise(function (ok) { setTimeout(function () { ok(LAY || {}); }, 1500); })]);
   }
 
-  /* ---------- our purchase bills ---------- */
-  function books() {
+  /* ---------- the purchase bills: from the register file, or the ones saved in NSBiz ---------- */
+  function nsbizBills() {
     var bz = $('#g2-biz').value;
     return DOCS.filter(function (d) { return (d.type === 'pbill' || d.type === 'note' && d.side === 'purchase') && key(d.seller && d.seller.name) === bz && !d.cancelled; }).map(function (d) {
       var pn = d.type === 'note', back = pn ? d.kind === 'debit' : d.kind === 'return', tt = B.itemTotals(d), s = back ? -1 : 1;
@@ -104,101 +37,144 @@
         txv: s * tt.taxable, igst: s * tt.igst, cgst: s * tt.cgst, sgst: s * tt.sgst, cess: 0, noGst: pn ? d.withGst === false : !!d.noGst };
     }).filter(function (b) { return !b.noGst; });
   }
-  function tax(x) { return r2(Math.abs(x.igst) + Math.abs(x.cgst) + Math.abs(x.sgst) + Math.abs(x.cess)); }
-  function stax(x) { return x.kind === 'cn' ? -tax(x) : tax(x); }   /* a supplier credit note takes ITC away (F3-7) */
+  function nsbizCount() { return DOCS.filter(function (d) { return d.type === 'pbill' && !d.cancelled; }).length; }
+  function books() { return ST.src === 'nsbiz' ? nsbizBills() : ST.reg ? ST.reg.bills : []; }
+  function opts() { return { tol: num($('#g2-tol').value), numdiff: $('#g2-nd').checked, cess: !$('#g2-nocess').checked, from: $('#g2-from').value, to: $('#g2-to').value }; }
   function inRange(d) { var f = $('#g2-from').value, to = $('#g2-to').value; return (!f || d >= f) && (!to || d <= to); }
-
-  function match() {
-    var tol = num($('#g2-tol').value), mine = books(), two = TWOB ? TWOB.rows.filter(function (x) { return x.sec !== 'isd'; }) : [];
-    var used = {}, res = { ok: [], diff: [], numdiff: [], only2b: [], onlybooks: [], noitc: [], nofile: [], t2b: 0, tbooks: 0, tok: 0 };
-    var idx = {}; mine.forEach(function (b, i) { var k = b.gstin + '|' + b.kind + '|' + nkey(b.no); (idx[k] = idx[k] || []).push(i); });
-    two.forEach(function (x) {
-      res.t2b += x.itc ? stax(x) : 0;
-      if (!x.itc) res.noitc.push(x);
-      var k = x.gstin + '|' + x.kind + '|' + nkey(x.no), hit = (idx[k] || []).filter(function (i) { return !used[i]; })[0];
-      if (hit == null) {   /* same supplier, same tax, different number */
-        hit = mine.map(function (b, i) { return i; }).filter(function (i) { var b = mine[i]; return !used[i] && b.gstin === x.gstin && b.kind === x.kind && Math.abs(tax(b) - tax(x)) <= tol && Math.abs(Math.abs(b.txv) - Math.abs(x.txv)) <= tol; })[0];
-        if (hit != null) { used[hit] = 1; res.numdiff.push({ b: mine[hit], x: x }); return; }
-        res.only2b.push(x); return;
-      }
-      used[hit] = 1;
-      var b = mine[hit], dt = Math.abs(Math.abs(b.txv) - Math.abs(x.txv)), dx = Math.abs(tax(b) - tax(x));
-      if (dt <= tol && dx <= tol && Math.abs(Math.abs(b.igst) - Math.abs(x.igst)) <= tol && (b.date === x.date || !x.date)) { res.ok.push({ b: b, x: x }); res.tok += x.itc ? stax(x) : 0; }
-      else res.diff.push({ b: b, x: x, why: [dt > tol || dx > tol ? t('g2.why.amt') : '', Math.abs(Math.abs(b.igst) - Math.abs(x.igst)) > tol && dx <= tol ? t('g2.why.head') : '', b.date !== x.date && x.date ? t('g2.why.date') : ''].filter(Boolean).join(', ') });
-    });
-    mine.forEach(function (b, i) { if (!used[i] && inRange(b.date)) { res.onlybooks.push(b); } if (inRange(b.date)) res.tbooks += stax(b); });
-    /* suppliers in our books for the period with nothing at all in 2B */
-    var in2b = {}; two.forEach(function (x) { in2b[x.gstin] = 1; });
-    var sup = {};
-    res.onlybooks.forEach(function (b) { if (b.gstin && !in2b[b.gstin]) { var s = sup[b.gstin] || (sup[b.gstin] = { gstin: b.gstin, name: b.name, n: 0, tax: 0 }); s.n++; s.tax = r2(s.tax + tax(b)); } });
-    res.nofile = Object.keys(sup).map(function (k) { return sup[k]; });
-    res.t2b = r2(res.t2b); res.tbooks = r2(res.tbooks); res.tok = r2(res.tok);
-    return res;
-  }
+  function tax(x) { return R && R.tax ? R.tax(x) : r2(Math.abs(x.igst) + Math.abs(x.cgst) + Math.abs(x.sgst) + Math.abs(x.cess || 0)); }
 
   /* ---------- screen ---------- */
   function m(n) { return money(n, false); }
   function list(id, items, head, cells, act) {
+    var all = ST.more[id], rows = all ? items : items.slice(0, SHOW);
     return '<section class="g1-sec" data-sec="' + id + '"><div class="g1-sh"><h3>' + esc(t('g2.s.' + id)) + ' <small class="soft">(' + items.length + ')</small></h3>' +
-      (items.length ? '<button type="button" class="btn sm" data-csv="' + id + '">CSV</button>' : '') + '</div><p class="soft g2-help">' + esc(t('g2.h.' + id)) + '</p>' +
+      (items.length ? '<span class="g2-dl"><button type="button" class="btn sm" data-xl="' + id + '">Excel</button><button type="button" class="btn sm" data-csv="' + id + '">CSV</button></span>' : '') + '</div><p class="soft g2-help">' + esc(t('g2.h.' + id)) + '</p>' +
       (items.length ? '<div class="g1-tw"><table class="g1-t"><thead><tr>' + head.map(function (h) { return '<th>' + esc(h) + '</th>'; }).join('') + (act ? '<th class="gt-noprint"></th>' : '') + '</tr></thead><tbody>' +
-        items.map(function (x, i) { return '<tr>' + cells(x).map(function (c) { return '<td' + (typeof c === 'number' ? ' class="n"' : '') + '>' + esc(typeof c === 'number' ? m(c) : c) + '</td>'; }).join('') + (act ? '<td class="gt-noprint">' + act(x, i) + '</td>' : '') + '</tr>'; }).join('') + '</tbody></table></div>' : '') + '</section>';
+        rows.map(function (x, i) { return '<tr>' + cells(x).map(function (c) { return '<td' + (typeof c === 'number' ? ' class="n"' : '') + '><bdi>' + esc(typeof c === 'number' ? m(c) : c) + '</bdi></td>'; }).join('') + (act ? '<td class="gt-noprint">' + act(x, i) + '</td>' : '') + '</tr>'; }).join('') + '</tbody></table></div>' +
+        (rows.length < items.length ? '<p><button type="button" class="btn sm" data-more="' + id + '">' + esc(t('g2.more', { n: items.length - rows.length })) + '</button></p>' : '') : '') + '</section>';
   }
-  var CSVS = {};
+  var REP = null;
+  function why(p) { return (p.why || []).map(function (w) { return t('g2.why.' + w); }).join(', '); }
   function draw() {
-    if (!TWOB) return;
-    R = match();
+    stepState();
+    if (!TWOB) { $('#g2-out').innerHTML = ''; $('#g2-files').hidden = true; var o0 = $('#g2-off'); if (o0) o0.innerHTML = ''; return; }
+    var mine = books();
+    if (!mine.length && ST.src === 'file') { $('#g2-out').innerHTML = '<p class="callout">' + esc(t('g2.needreg')) + '</p>'; $('#g2-files').hidden = true; var o1 = $('#g2-off'); if (o1) o1.innerHTML = ''; return; }
+    R = C.match(TWOB.rows, mine, opts());
     var r = R, H = [t('g2.c.sup'), t('g2.c.no'), t('g2.c.date'), t('g2.c.txv'), t('g2.c.tax')];
     var one = function (x) { return [x.name ? x.name + ' · ' + x.gstin : x.gstin, x.no, show(x.date), r2(x.txv), tax(x)]; };
-    var pair = function (p) { return [(p.x.name || p.b.name) + ' · ' + p.x.gstin, p.b.no + (nkey(p.b.no) !== nkey(p.x.no) ? ' / 2B: ' + p.x.no : ''), show(p.b.date) + (p.x.date && p.x.date !== p.b.date ? ' / 2B: ' + show(p.x.date) : ''), r2(p.b.txv), r2(p.x.txv), tax(p.b), tax(p.x), p.why || ''].filter(function (c, i) { return i < 7 || p.why !== undefined; }); };
+    var pair = function (p) { return [(p.x.name || p.b.name) + ' · ' + p.x.gstin, p.b.no + (nkey(p.b.no) !== nkey(p.x.no) ? ' / 2B: ' + p.x.no : ''), show(p.b.date) + (p.x.date && p.x.date !== p.b.date ? ' / 2B: ' + show(p.x.date) : ''), r2(p.b.txv), r2(p.x.txv), tax(p.b), tax(p.x)]; };
     var PH = [t('g2.c.sup'), t('g2.c.no'), t('g2.c.date'), t('g2.c.txvb'), t('g2.c.txv2'), t('g2.c.taxb'), t('g2.c.tax2')];
-    CSVS = {
-      ok: [PH].concat(r.ok.map(pair)), diff: [PH.concat([t('g2.c.why')])].concat(r.diff.map(pair)), numdiff: [PH].concat(r.numdiff.map(pair)),
-      only2b: [H.concat([t('g2.c.itc')])].concat(r.only2b.map(function (x) { return one(x).concat([x.itc ? 'Y' : 'N']); })), onlybooks: [H].concat(r.onlybooks.map(one)),
-      noitc: [H.concat([t('g2.c.rsn')])].concat(r.noitc.map(function (x) { return one(x).concat([x.rsn]); })), nofile: [[t('g2.c.sup'), 'GSTIN', t('g2.c.bills'), t('g2.c.tax')]].concat(r.nofile.map(function (s) { return [s.name, s.gstin, String(s.n), s.tax]; }))
-    };
-    var h = '<div class="g1-print-hd"><b>' + esc(t('g2.for', { g: TWOB.gstin || '', p: TWOB.period || '' })) + '</b></div>' +
-      '<div class="g1-tiles"><div><span>' + esc(t('g2.k.2b')) + '</span><b>' + m(r.t2b) + '</b></div><div><span>' + esc(t('g2.k.books')) + '</span><b>' + m(r.tbooks) + '</b></div>' +
-      '<div class="hi"><span>' + esc(t('g2.k.ok')) + '</span><b>' + m(r.tok) + '</b></div><div><span>' + esc(t('g2.k.n')) + '</span><b>' + r.ok.length + ' / ' + (r.ok.length + r.diff.length + r.numdiff.length + r.only2b.length) + '</b></div></div>' +
-      (TWOB.gstin && SELLER() && SELLER().gstin && g15(SELLER().gstin) !== g15(TWOB.gstin) ? '<p class="callout">' + esc(t('g2.w.gstin', { a: TWOB.gstin, b: SELLER().gstin })) + '</p>' : '') +
-      list('diff', r.diff, PH.concat([t('g2.c.why')]), pair) + list('only2b', r.only2b, H, one, function (x, i) { return x.sec === 'impg' || x.sec === 'impgsez' || x.kind === 'dn' ? '' : '<button type="button" class="btn sm" data-add2b="' + i + '">' + esc(t('uf.add2b')) + '</button>'; }) + list('onlybooks', r.onlybooks, H, one) + list('nofile', r.nofile, [t('g2.c.sup'), 'GSTIN', t('g2.c.bills'), t('g2.c.tax')], function (s) { return [s.name, s.gstin, String(s.n), s.tax]; }) +
+    REP = C.report(r, { gstin: TWOB.gstin, period: perText(), src: srcText(), date: NS.today() }, t);
+    var gst = TWOB.gstins.length > 1 ? '<p class="callout">' + esc(t('g2.w.many', { g: TWOB.gstins.join(', ') })) + '</p>' : '';
+    var me = SELLER();
+    var h = '<div class="g1-print-hd"><b>' + esc(t('g2.for', { g: TWOB.gstin || '', p: perText() })) + '</b><br>' + esc(srcText()) + '</div>' + (ST.sample ? '<p class="callout g2-sam">' + esc(t('g2.sam.on')) + '</p>' : '') +
+      '<div class="g1-tiles"><div><span>' + esc(t('g2.k.2b')) + '</span><b>' + m(r.t2b) + '</b></div><div><span>' + esc(t(ST.src === 'nsbiz' ? 'g2.k.books' : 'g2.k.reg')) + '</span><b>' + m(r.tbooks) + '</b></div>' +
+      '<div class="hi"><span>' + esc(t('g2.k.ok')) + '</span><b>' + m(r.tok) + '</b></div><div><span>' + esc(t('g2.k.n')) + '</span><b>' + r.ok.length + ' / ' + (r.ok.length + r.diff.length + r.numdiff.length + r.only2b.length) + '</b></div></div>' + gst +
+      (ST.src === 'nsbiz' && TWOB.gstin && me && me.gstin && g15(me.gstin) !== g15(TWOB.gstin) ? '<p class="callout">' + esc(t('g2.w.gstin', { a: TWOB.gstin, b: me.gstin })) + '</p>' : '') +
+      '<div class="g2-acts gt-noprint"><button type="button" class="btn primary" data-do="report" data-ic="xls">' + esc(t('g2.rep')) + '</button><button type="button" class="btn" data-do="print">' + esc(t('g1.print')) + '</button><button type="button" class="btn" data-do="share">' + esc(t('g1.share')) + '</button>' +
+      (ST.src === 'file' && !ST.sample && ST.reg && ST.reg.bills.length ? '<button type="button" class="btn" data-do="savens">' + esc(t('g2.savens')) + '</button>' : '') + '</div>' +
+      list('diff', r.diff, PH.concat([t('g2.c.why')]), function (p) { return pair(p).concat([why(p)]); }) +
+      list('only2b', r.only2b, H, one, ST.src === 'nsbiz' ? function (x, i) { return x.kind === 'dn' ? '' : '<button type="button" class="btn sm" data-add2b="' + i + '">' + esc(t('uf.add2b')) + '</button>'; } : null) +
+      list('onlybooks', r.onlybooks, H, one) + list('nofile', r.nofile, [t('g2.c.sup'), 'GSTIN', t('g2.c.bills'), t('g2.c.tax')], function (s) { return [s.name, s.gstin, String(s.n), s.tax]; }) +
+      follow(r) +
       list('numdiff', r.numdiff, PH, pair) + list('noitc', r.noitc, H.concat([t('g2.c.rsn')]), function (x) { return one(x).concat([x.rsn || '—']); }) + list('ok', r.ok, PH, pair);
     $('#g2-out').innerHTML = h;
     var off = $('#g2-off'); if (off) off.innerHTML = official(r);
     $('#g2-files').hidden = false;
-    keep(r);
+    if (ST.src === 'nsbiz') keep(r);
+    var k0 = $('#g2-kept'); if (k0 && ST.src !== 'nsbiz') k0.remove();
   }
-  /* S-6 (ERP round 1, r1-gst): the match is kept for GSTR-3B in data home meta 'gstr2b' '<business key>|<YYYY-MM of the 2B period>' =
-     { at, ok: [ids of bills and notes shown in 2B with ITC available], noitc: [ids shown with ITC not available], impg: { igst, cess } of
-     import of goods (4(A)(1)) }. GSTR-3B then takes ITC of the bills this 2B shows, whatever their date (rule 36(4), s.16(2)(aa)).
-     Kept again whenever the result changes; a bill matched in two months counts in the first. */
+  function perText() {
+    var ps = TWOB ? TWOB.periods : [], f = function (p) { return /^\d{6}$/.test(p) ? MONF[+p.slice(0, 2) - 1].slice(0, 3) + ' ' + p.slice(2) : p; };
+    return !ps.length ? '—' : ps.length === 1 ? f(ps[0]) : f(ps[0]) + ' – ' + f(ps[ps.length - 1]) + ' (' + t('g2.nmon', { n: ps.length }) + ')';
+  }
+  function srcText() { return ST.src === 'nsbiz' ? t('g2.src.ns') : ST.regName ? t('g2.src.file', { f: ST.regName }) : ''; }
+
+  /* ---------- supplier follow-up: WhatsApp and email, written out for each supplier; the person sends them ---------- */
+  var FU = [];
+  function contactOf(g) {
+    var p = PARTIES.filter(function (x) { return g15(x.gstin) === g; })[0] || {};
+    var mob = String(p.phone || p.mobile || '').replace(/\D/g, ''); try { var keep0 = JSON.parse(localStorage.getItem('ns-g2-fu') || '{}')[g] || {}; mob = mob || keep0.p || ''; return { phone: mob, email: p.email || keep0.e || '' }; } catch (e) { return { phone: mob, email: p.email || '' }; }
+  }
+  function remember(g, ph, em) { try { var o = JSON.parse(localStorage.getItem('ns-g2-fu') || '{}'); o[g] = { p: ph, e: em }; localStorage.setItem('ns-g2-fu', JSON.stringify(o)); } catch (e) {} }
+  function msgOf(s) { var me = SELLER() || {}; return C.message(s, { gstin: TWOB.gstin || me.gstin || '', name: ST.sample ? '' : me.name || '' }, t, function (n) { return money(n); }, show); }
+  function follow(r) {
+    FU = C.followUp(r);
+    if (!FU.length) return '';
+    return '<section class="g1-sec g2-fu gt-noprint" data-sec="fu"><div class="g1-sh"><h3>' + esc(t('g2.fu.t')) + ' <small class="soft">(' + FU.length + ')</small></h3></div><p class="soft g2-help">' + esc(t('g2.fu.h')) + '</p>' +
+      FU.slice(0, ST.more.fu ? FU.length : 30).map(function (s, i) {
+        var c = contactOf(s.gstin);
+        return '<details class="g2-card"><summary><b>' + esc(s.name || s.gstin) + '</b> <span class="soft">' + esc(s.gstin) + ' · ' + esc(t('g2.fu.n', { a: s.miss.length, b: s.diff.length })) + '</span></summary>' +
+          '<div class="g2-fu-f"><label>' + esc(t('g2.fu.ph')) + '<input inputmode="tel" autocomplete="off" data-fuph="' + i + '" value="' + esc(c.phone) + '" placeholder="98xxxxxxxx"></label><label>' + esc(t('g2.fu.em')) + '<input type="email" autocomplete="off" data-fuem="' + i + '" value="' + esc(c.email) + '"></label></div>' +
+          '<textarea class="g2-msg" rows="7" data-fumsg="' + i + '" aria-label="' + esc(t('g2.fu.msg')) + '">' + esc(msgOf(s)) + '</textarea>' +
+          '<div class="g2-acts"><button type="button" class="btn sm" data-fu="wa" data-i="' + i + '" data-ic="wa">WhatsApp</button><button type="button" class="btn sm" data-fu="mail" data-i="' + i + '">' + esc(t('g2.fu.mail')) + '</button><button type="button" class="btn sm" data-fu="copy" data-i="' + i + '">' + esc(t('g2.fu.copy')) + '</button></div></details>';
+      }).join('') + (FU.length > 30 && !ST.more.fu ? '<p><button type="button" class="btn sm" data-more="fu">' + esc(t('g2.more', { n: FU.length - 30 })) + '</button></p>' : '') + '<p class="soft">' + esc(t('g2.fu.never')) + '</p></section>';
+  }
+  function fuAct(how, i) {
+    var s = FU[i]; if (!s) return;
+    var txt = ($('[data-fumsg="' + i + '"]') || {}).value || msgOf(s), ph = (($('[data-fuph="' + i + '"]') || {}).value || '').replace(/\D/g, ''), em = (($('[data-fuem="' + i + '"]') || {}).value || '').trim();
+    if (ph.length === 10) ph = '91' + ph;
+    remember(s.gstin, ph, em);
+    if (how === 'copy') { (navigator.clipboard ? navigator.clipboard.writeText(txt) : Promise.reject()).then(function () { NS.toast(t('g2.fu.copied')); }, function () { NS.toast(t('g2.fu.nocopy'), 'bad'); }); return; }
+    var url = how === 'wa' ? 'https://wa.me/' + (ph.length >= 11 ? ph : '') + '?text=' + encodeURIComponent(txt) : 'mailto:' + encodeURIComponent(em) + '?subject=' + encodeURIComponent(t('g2.fu.subj', { g: TWOB.gstin || '' })) + '&body=' + encodeURIComponent(txt);
+    if (how === 'wa') window.open(url, '_blank', 'noopener'); else location.href = url;
+  }
+
+  /* ---------- kept for GSTR-3B (NSBiz bills only) ----------
+     S-6 (ERP round 1, r1-gst): data home meta 'gstr2b' '<business key>|<YYYY-MM of the 2B period>' = { at, ok, noitc, impg }. With
+     several months open, each month is kept on its own. */
   var KEPT = '';
   function keep(r) {
-    var p = String(TWOB && TWOB.period || ''), mm = p.match(/^(\d{2})(\d{4})$/), bz = $('#g2-biz').value; if (!mm || !bz) return;
-    var ok = [], no = [], im = { igst: 0, cess: 0 };
-    r.ok.concat(r.diff, r.numdiff).forEach(function (q) { if (q.b && q.b.id) (q.x.itc ? ok : no).push(q.b.id); });
-    TWOB.rows.forEach(function (x) { if ((x.sec === 'impg' || x.sec === 'impgsez') && x.itc) { im.igst = r2(im.igst + num(x.igst)); im.cess = r2(im.cess + num(x.cess)); } });
-    var k = bz + '|' + mm[2] + '-' + mm[1], rec = { ok: ok.sort(), noitc: no.sort(), impg: im }, sig = k + JSON.stringify(rec);
-    if (sig === KEPT) return; KEPT = sig;
-    NSStore.meta('gstr2b').then(function (M) { M = M || {}; M[k] = Object.assign({ at: Date.now() }, rec); return NSStore.meta('gstr2b', M); })
-      .then(function () { var st = $('#g2-kept'); if (!st) { st = document.createElement('p'); st.id = 'g2-kept'; st.className = 'soft'; $('#g2-out').insertAdjacentElement('beforebegin', st); } st.textContent = t('g2.kept', { n: ok.length, p: mm[1] + '/' + mm[2] }); })
-      .catch(function () {});
+    var bz = $('#g2-biz').value; if (!bz || !TWOB) return;
+    var per = {};
+    r.ok.concat(r.diff, r.numdiff).forEach(function (q) { var p = q.x.period; if (!/^\d{6}$/.test(p || '') || !q.b || !q.b.id) return; var o = per[p] || (per[p] = { ok: [], noitc: [], impg: { igst: 0, cess: 0 } }); (q.x.itc ? o.ok : o.noitc).push(q.b.id); });
+    TWOB.periods.forEach(function (p) { if (/^\d{6}$/.test(p)) per[p] = per[p] || { ok: [], noitc: [], impg: { igst: 0, cess: 0 } }; });
+    var ks = Object.keys(per); if (!ks.length) return;
+    var sig = bz + JSON.stringify(per); if (sig === KEPT) return; KEPT = sig;
+    NSStore.meta('gstr2b').then(function (M) {
+      M = M || {}; ks.forEach(function (p) { var o = per[p]; o.ok.sort(); o.noitc.sort(); M[bz + '|' + p.slice(2) + '-' + p.slice(0, 2)] = Object.assign({ at: Date.now() }, o); });
+      return NSStore.meta('gstr2b', M);
+    }).then(function () {
+      var n = ks.reduce(function (a, p) { return a + per[p].ok.length; }, 0), st = $('#g2-kept');
+      if (!st) { st = document.createElement('p'); st.id = 'g2-kept'; st.className = 'soft'; $('#g2-out').insertAdjacentElement('beforebegin', st); }
+      st.textContent = t('g2.kept', { n: n, p: perText() });
+    }).catch(function () {});
   }
-  /* a bill found only in GSTR-2B: save it as a purchase bill (unpaid) in the data home, one line at the bill's tax rate */
+  /* a bill found only in GSTR-2B (NSBiz bills): save it as a purchase bill (unpaid), one line at the bill's tax rate */
   var RATES = [0, 0.1, 0.25, 1.5, 3, 5, 12, 18, 28, 40];
-  function addBill(x, btn) {
-    var s = SELLER(); if (!x || !s || !s.name) { NS.toast(t('g3.nobiz'), 'bad'); return; }
+  function billDoc(x, s) {
     var txv = Math.abs(x.txv), g = txv ? (Math.abs(x.igst) + Math.abs(x.cgst) + Math.abs(x.sgst)) / txv * 100 : 0;
     var near = RATES.reduce(function (a, r) { return Math.abs(r - g) < Math.abs(a - g) ? r : a; }, 18);
-    if (!NS.okSync(t('uf.add2bq', { no: x.no, p: x.name || x.gstin }))) return;
     var sel = JSON.parse(JSON.stringify(s)); delete sel.id; delete sel.created; delete sel.updated;
-    var d = { type: 'pbill', kind: x.kind === 'cn' ? 'return' : 'bill', app: 1, from2b: 1, seller: sel, buyer: { name: x.name || x.gstin, gstin: x.gstin, state: x.gstin.slice(0, 2) }, no: x.no, date: x.date || NS.today(), round: false, noGst: false,
-      items: [{ desc: 'Purchase as per GSTR-2B', hsn: '', qty: 1, unit: 'Nos', rate: txv, gst: Math.abs(near - g) <= 0.1 ? near : r2(g) }] };
+    var d = { type: 'pbill', kind: x.kind === 'cn' ? 'return' : 'bill', app: 1, seller: sel, buyer: { name: x.name || x.gstin, gstin: x.gstin, state: x.gstin.slice(0, 2) }, no: x.no, date: x.date || NS.today(), round: false, noGst: false,
+      items: [{ desc: 'Purchase as per ' + (x.src ? 'purchase register' : 'GSTR-2B'), hsn: '', qty: 1, unit: 'Nos', rate: txv, gst: Math.abs(near - g) <= 0.1 ? near : r2(g) }] };
     if (d.kind === 'return') d.orig = { no: '' }; else d.due = '';
     var tt = B.itemTotals(d); d.tax = { taxable: tt.taxable, cgst: tt.cgst, sgst: tt.sgst, igst: tt.igst }; d.total = r2(tt.taxable + tt.cgst + tt.sgst + tt.igst);
+    return d;
+  }
+  function addBill(x, btn) {
+    var s = SELLER(); if (!x || !s || !s.name) { NS.toast(t('g3.nobiz'), 'bad'); return; }
+    if (!NS.okSync(t('uf.add2bq', { no: x.no, p: x.name || x.gstin }))) return;
+    var d = billDoc(x, s); d.from2b = 1;
     btn.disabled = true;
     NSStore.put('doc', d).then(function (rec) { DOCS.push(rec); NS.toast(t('uf.add2bok', { no: x.no })); draw(); }, function (err) { btn.disabled = false; NS.toast(err.message, 'bad'); });
   }
+  /* the register file's bills into NSBiz as purchase bills, only on the person's press; bills already there (same supplier GSTIN and
+     number) are left out. Each bill is one line at its tax rate, as "Add to my purchases" does. */
+  function saveToNsbiz() {
+    if (!ST.reg || ST.sample) { NS.toast(t('g2.sam.nosave'), 'bad'); return; }
+    var s = SELLER() || BIZ.filter(function (b) { return g15(b.gstin) === g15(TWOB && TWOB.gstin); })[0];
+    if (!s || !s.name) { NS.toast(t('g2.savens.nobiz'), 'bad'); return; }
+    var have = {}; DOCS.forEach(function (d) { if (d.type === 'pbill' && d.buyer) have[g15(d.buyer.gstin) + '|' + nkey(d.no)] = 1; });
+    var todo = ST.reg.bills.filter(function (b) { return !have[b.gstin + '|' + nkey(b.no)]; });
+    if (!todo.length) { NS.toast(t('g2.savens.none')); return; }
+    if (!NS.okSync(t('g2.savens.q', { n: todo.length, b: s.name, k: ST.reg.bills.length - todo.length }))) return;
+    var n = 0;
+    NS.eachSeq(todo, function (b) { var d = billDoc(b, s); d.fromReg = 1; return NSStore.put('doc', d).then(function (rec) { DOCS.push(rec); n++; }); }, { label: t('g2.savens') })
+      .then(function () { NS.toast(t('g2.savens.ok', { n: n, b: s.name })); fillBiz(); }, function (e) { NS.toast((e && e.message) || String(e), 'bad'); });
+  }
+
   /* the statement as Form GSTR-2B lays out its summary (rule 60(7) of the CGST Rules): ITC available (Part A), ITC reversal (Part B),
      ITC not available, each with the GSTR-3B table it goes to; then the match with your purchase bills */
   function official(r) {
@@ -235,28 +211,31 @@
     if (NS.gstForm && NS.gstForm.inApp) { out.parentNode.insertBefore(d, out); NS.gstForm.fold(out, 'See every bill as the working'); } else out.parentNode.insertBefore(d, out.nextSibling);
   })();
   function SELLER() { var bz = $('#g2-biz').value; return BIZ.filter(function (b) { return key(b.name) === bz; })[0] || (DOCS.filter(function (d) { return key(d.seller && d.seller.name) === bz; })[0] || {}).seller; }
-  function save(blob, name) { var a = document.createElement('a'), u = URL.createObjectURL(blob); a.href = u; a.download = name; document.body.appendChild(a); a.click(); a.remove(); setTimeout(function () { URL.revokeObjectURL(u); }, 4000); }
-  function csvCell(v) { v = v == null ? '' : String(v); return /[",\n]/.test(v) ? '"' + v.replace(/"/g, '""') + '"' : v; }
-  function csv(id) { save(new Blob(['﻿' + CSVS[id].map(function (r) { return r.map(csvCell).join(','); }).join('\r\n') + '\r\n'], { type: 'text/csv;charset=utf-8' }), 'GSTR-2B match ' + id + '.csv'); }
-  /* purchase register for the portal's Matching Offline Tool */
+  function save(blob, name) { if (NS.saveFile) { NS.saveFile(blob, name); return; } var a = document.createElement('a'), u = URL.createObjectURL(blob); a.href = u; a.download = name; document.body.appendChild(a); a.click(); a.remove(); setTimeout(function () { URL.revokeObjectURL(u); }, 4000); }
+  function fname(w, ext) { return 'GSTR-2B ' + (TWOB && TWOB.gstin ? TWOB.gstin + ' ' : '') + perText().replace(/[^\w\- ]+/g, ' ').replace(/\s+/g, ' ').trim() + ' ' + w + '.' + ext; }
+  function csv(id) { save(new Blob(['﻿' + C.csv(REP.lists[id])], { type: 'text/csv;charset=utf-8' }), fname(t('g2.s.' + id), 'csv')); }
+  function xlOf(sheets, name) { NS.loadLazy(['xlsx.js']).then(function () { save(NS.xlsx.write(sheets), name); }, function () { NS.toast(t('g1.xfail'), 'bad'); }); }
+  function xl(id) { xlOf([[t('g2.s.' + id).slice(0, 31).replace(/[\\\/?*\[\]:]/g, ' '), REP.lists[id]]], fname(t('g2.s.' + id), 'xlsx')); }
+  /* purchase register for the portal's Matching Offline Tool (PurchaseRegister_Template_v2.4: GSTIN C1, year E1, period E2, headers row 5) */
   function register() {
-    var mine = books().filter(function (b) { return inRange(b.date); }), s = SELLER() || {}, f = $('#g2-from').value || NS.today();
+    var mine = books().filter(function (b) { return inRange(b.date); }), s = SELLER() || {}, f = $('#g2-from').value || NS.today(), g = ST.src === 'nsbiz' ? g15(s.gstin) : g15(TWOB && TWOB.gstin || s.gstin);
+    if (!mine.length) { NS.toast(t('g2.noregbills'), 'bad'); return; }
     var y = +f.slice(0, 4), mo = +f.slice(5, 7), fy = mo >= 4 ? y + '-' + String(y + 1).slice(2) : (y - 1) + '-' + String(y).slice(2);
     NS.toast(t('g1.making'));
     NS.loadJs(XLSX_JS[0], XLSX_JS[1]).then(function () {
       var wb = new window.ExcelJS.Workbook(), ws = wb.addWorksheet('Purchase Register');
       wb.creator = 'Nivesh Sahayak';
-      ws.getCell('B1').value = 'GSTIN of recipient* : '; ws.getCell('C1').value = g15(s.gstin); ws.getCell('D1').value = 'Financial year* :'; ws.getCell('E1').value = fy;
+      ws.getCell('B1').value = 'GSTIN of recipient* : '; ws.getCell('C1').value = g; ws.getCell('D1').value = 'Financial year* :'; ws.getCell('E1').value = fy;
       ws.getCell('B2').value = 'Trade/Legal name:'; ws.getCell('C2').value = s.name || ''; ws.getCell('D2').value = 'Tax period* : '; ws.getCell('E2').value = MONF[mo - 1];
       ws.getRow(5).values = ['GSTIN of Supplier/ECO *', 'Trade/Legal name', 'Type of inward supplies *', 'Document type *', 'Document number *', 'Document date *', 'Taxable value (₹) *', 'Integrated tax (₹) ', 'Central tax (₹) ', 'State/ UT tax (₹) ', 'Cess (₹) '];
       ws.getRow(5).font = { bold: true };
       mine.forEach(function (b, i) {
-        var p = b.date.split('-');
-        ws.getRow(6 + i).values = [b.gstin, b.name, 'B2B', b.kind === 'cn' ? 'Credit Note' : 'Invoice', b.no, p[2] + '/' + p[1] + '/' + p[0], Math.abs(b.txv), Math.abs(b.igst), Math.abs(b.cgst), Math.abs(b.sgst), 0];
+        var p = String(b.date || '').split('-');
+        ws.getRow(6 + i).values = [b.gstin, b.name, 'B2B', b.kind === 'cn' ? 'Credit Note' : b.kind === 'dn' ? 'Debit Note' : 'Invoice', b.no, p.length === 3 ? p[2] + '/' + p[1] + '/' + p[0] : '', Math.abs(b.txv), Math.abs(b.igst), Math.abs(b.cgst), Math.abs(b.sgst), Math.abs(b.cess || 0)];
       });
       [18, 30, 14, 14, 18, 14, 16, 14, 14, 14, 10].forEach(function (w, i) { ws.getColumn(i + 1).width = w; });
       return wb.xlsx.writeBuffer();
-    }).then(function (buf) { save(new Blob([buf], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }), 'Purchase register ' + (s.gstin || '') + ' ' + MONF[mo - 1] + ' ' + y + '.xlsx'); })
+    }).then(function (buf) { save(new Blob([buf], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }), 'Purchase register ' + g + ' ' + MONF[mo - 1] + ' ' + y + '.xlsx'); })
       .catch(function () { NS.toast(t('g1.xfail'), 'bad'); });
   }
   /* the department's "GSTR2 Excel Workbook Template" (inside the Returns Offline Tool): the purchase side laid out the way the
@@ -369,55 +348,203 @@
       NS.toast(w === 'notims' || w === 'nosheet' || w === 'notxl' ? 'Choose the IMS Offline Tool file (.xlsm) into which you loaded the records downloaded from the IMS dashboard.' : 'Could not read the file: ' + (w || e), 'bad');
     });
   }
-  function setRange(p) {   /* 2B period MMYYYY -> that month */
-    var m2 = String(p || '').match(/^(\d{2})(\d{4})$/);
-    if (!m2) return;
-    var y = +m2[2], mo = +m2[1], pad = function (n) { return (n < 10 ? '0' : '') + n; };
-    $('#g2-from').value = y + '-' + pad(mo) + '-01'; $('#g2-to').value = y + '-' + pad(mo) + '-' + pad(new Date(y, mo, 0).getDate());
+
+  /* ---------- step 1: the GSTR-2B files ---------- */
+  function readSheets(file) {
+    return file.arrayBuffer().then(function (buf) {
+      return NS.loadJs(SHEETJS[0], SHEETJS[1]).then(function () {
+        var X = window.XLSX, wb = X.read(new Uint8Array(buf), { type: 'array', dense: true });
+        return wb.SheetNames.map(function (n) { return { name: n, rows: X.utils.sheet_to_json(wb.Sheets[n], { header: 1, raw: true, defval: '', blankrows: true }) }; });
+      });
+    });
   }
-  function open(file) {
+  function open2b(files) {
     var st = $('#g2-file-st');
-    st.textContent = t('g2.reading', { f: file.name });
-    var p = /\.json$/i.test(file.name) || file.type === 'application/json' ? file.text().then(function (s) { return fromJson(JSON.parse(s)); }) : file.arrayBuffer().then(fromExcel);
-    p.then(function (o) {
-      if (!o.rows.length) { st.textContent = t('g2.empty'); return; }
-      TWOB = o; setRange(o.period);
-      /* pick the business whose GSTIN the 2B file is for */
-      var hit = o.gstin && BIZ.concat(DOCS.map(function (d) { return d.seller; })).filter(function (x) { return x && g15(x.gstin) === g15(o.gstin); })[0];
-      if (hit && $('#g2-biz option[value="' + key(hit.name).replace(/"/g, '') + '"]')) $('#g2-biz').value = key(hit.name);
-      st.textContent = t('g2.read', { n: o.rows.length, g: o.gstin || '—', p: o.period ? o.period.slice(0, 2) + '/' + o.period.slice(2) : '—' });
-      draw();
-    }).catch(function () { st.textContent = t('g2.bad'); });
+    files = Array.prototype.slice.call(files || []);
+    if (!files.length) return;
+    if (ST.sample) clearAll();
+    st.textContent = t('g2.reading', { f: files.map(function (f) { return f.name; }).join(', ') });
+    Promise.all(files.map(function (f) {
+      var p = /\.json$/i.test(f.name) || f.type === 'application/json' ? f.text().then(function (s) { return C.read2b(JSON.parse(s)); }) : readSheets(f).then(C.read2bSheets);
+      return p.then(function (o) { return { name: f.name, data: o }; }, function () { return { name: f.name, bad: 1 }; });
+    })).then(function (got) {
+      var bad = got.filter(function (x) { return x.bad || !x.data.rows.length; });
+      got.filter(function (x) { return !x.bad && x.data.rows.length; }).forEach(function (x) { ST.files.push(x); });
+      after2b(bad.length ? t('g2.bad1', { f: bad.map(function (x) { return x.name; }).join(', ') }) : '');
+    });
   }
-  function start() {
-    var rg = $('[data-do="reg"]'); if (rg && !$('[data-do="g2tpl"]')) rg.insertAdjacentHTML('afterend', ' <button type="button" class="btn" data-do="g2tpl" data-ic="xls" title="Fills the official GSTR-2 Excel template of the Returns Offline Tool (gst.gov.in) from your purchase bills of these dates and saves it as a new file">Fill the GSTR-2 template (Excel)</button> <button type="button" class="btn sm" data-do="g2own" data-noic title="Choose a newer Returns Offline Tool download from gst.gov.in">Change template file</button><span class="soft xl-tpl" data-tpl="gstr2"></span> <button type="button" class="btn" data-do="ims" data-ic="xls" title="Choose your IMS Offline Tool file after loading the records downloaded from the IMS dashboard: NSBiz suggests Accepted or Pending for each supplier document from your purchase bills">Suggest IMS actions (Excel)</button>'); showTpl();
-    document.addEventListener('ns-lang', function () { $('#g2-status').textContent = t('g2.loaded', { n: DOCS.filter(function (d) { return d.type === 'pbill'; }).length }); draw(); });   /* the language pack can arrive after the first drawing */
-    NSStore.ready().then(function () { return Promise.all([NSStore.list('doc'), NSStore.list('biz')]); }).then(function (x) {
-      DOCS = x[0] || []; BIZ = x[1] || [];
-      var seen = {}, bl = [];
-      BIZ.concat(DOCS.filter(function (d) { return d.type === 'pbill'; }).map(function (d) { return d.seller; })).forEach(function (s) { var k = key(s && s.name); if (k && !seen[k]) { seen[k] = 1; bl.push([k, s.name + (s.gstin ? ' (' + s.gstin + ')' : '')]); } });
-      $('#g2-biz').innerHTML = bl.length ? bl.map(function (b) { return '<option value="' + esc(b[0]) + '">' + esc(b[1]) + '</option>'; }).join('') : '<option value="">' + esc(t('g3.nobiz')) + '</option>';
-      var n = DOCS.filter(function (d) { return d.type === 'pbill'; }).length;
-      $('#g2-status').textContent = t('g2.loaded', { n: n });
-      if (!$('#g2-from').value) { var d = new Date(); d.setDate(1); d.setMonth(d.getMonth() - 1); setRange(('0' + (d.getMonth() + 1)).slice(-2) + d.getFullYear()); }
-      draw();
-    }).catch(function () { $('#g2-status').textContent = t('g1.fail'); });
-    $('#g2-file').addEventListener('change', function () { if (this.files[0]) open(this.files[0]); });
-    var drop = $('#g2-drop');
+  function after2b(note) {
+    var st = $('#g2-file-st');
+    if (!ST.files.length) { TWOB = null; st.textContent = note || t('g2.privacy'); draw(); return; }
+    TWOB = C.join(ST.files);
+    ST.files = ST.files.filter(function (f) { return TWOB.files.indexOf(f.name) >= 0; });
+    var rg = C.range(TWOB.periods); if (rg[0]) { $('#g2-from').value = rg[0]; $('#g2-to').value = rg[1]; }
+    var hit = TWOB.gstin && BIZ.concat(DOCS.map(function (d) { return d.seller; })).filter(function (x) { return x && g15(x.gstin) === g15(TWOB.gstin); })[0];
+    if (hit && $('#g2-biz option[value="' + key(hit.name).replace(/"/g, '') + '"]')) $('#g2-biz').value = key(hit.name);
+    st.innerHTML = '<b>' + esc(t('g2.read2', { n: TWOB.rows.length, f: ST.files.length, g: TWOB.gstin || '—', p: perText() })) + '</b>' + (TWOB.dup.length ? ' ' + esc(t('g2.dup', { f: TWOB.dup.join(', ') })) : '') + (note ? ' ' + esc(note) : '') +
+      ' <button type="button" class="btn sm" data-do="clr2b">' + esc(t('g2.clear')) + '</button>';
+    if (ST.regBook) readReg();   /* a rate-only register needs the business GSTIN from the 2B */
+    else draw();
+  }
+
+  /* ---------- step 2: the purchase register ---------- */
+  function openReg(file) {
+    if (!file) return;
+    if (ST.sample) clearAll();
+    var st = $('#g2-reg-st');
+    st.textContent = t('g2.reading', { f: file.name });
+    ST.src = 'file'; ST.force = {}; srcRadios();
+    var isXml = /\.xml$/i.test(file.name) || /^(text|application)\/xml$/.test(file.type);   /* an .xlsx is "application/vnd.openxmlformats-...": not Tally XML */
+    if (isXml) { readTally(file); return; }
+    var p = /\.(csv|txt)$/i.test(file.name) ? file.text().then(function (s) { return [{ name: file.name.replace(/\.[^.]+$/, ''), rows: C.readCsv(s) }]; }) : readSheets(file);
+    p.then(function (book) { ST.regBook = book; ST.regName = file.name; readReg(); }, function () { st.textContent = t('g2.regbad'); });
+  }
+  /* Tally's day book: read in parts so a big file never freezes the page */
+  function readTally(file) {
+    var st = $('#g2-reg-st'), c = window.NSTallyIn && NSTallyIn.collector(), size = file.size, at = 0, PART = 4 << 20;
+    if (!c) { st.textContent = t('g2.regbad'); return; }
+    (function next() {
+      if (at >= size) { c.end(); var R0 = C.tally(c.M); ST.regBook = null; ST.regName = file.name; ST.reg = R0; regDone(); return; }
+      file.slice(at, at + PART).arrayBuffer().then(function (b) { c.feed(b); at += PART; st.textContent = t('g2.readpc', { f: file.name, p: Math.min(100, Math.round(at / size * 100)) }); setTimeout(next, 0); }, function () { st.textContent = t('g2.regbad'); });
+    })();
+  }
+  function readReg() {
+    layouts().then(function (L) {
+      ST.reg = C.register(ST.regBook, { own: TWOB && TWOB.gstin || (SELLER() || {}).gstin || '', layouts: L, force: ST.force });
+      regDone();
+    });
+  }
+  var WHY = { total: 'g2.sk.total', nogstin: 'g2.sk.nogstin', empty: 'g2.sk.empty', badgstin: 'g2.sk.badgstin', chk: 'g2.sk.chk', nono: 'g2.sk.nono', baddate: 'g2.sk.baddate' };
+  function regDone() {
+    var st = $('#g2-reg-st'), Rg = ST.reg;
+    if (!Rg.bills.length) {
+      st.innerHTML = '<b>' + esc(t('g2.reg0')) + '</b> ' + (ST.regBook ? '<button type="button" class="btn sm" data-do="cols">' + esc(t('g2.cols')) + '</button>' : '');
+      if (ST.regBook) colsBox();
+      draw(); return;
+    }
+    var real = Rg.skipped.filter(function (s) { return s.why !== 'total' && !s.kept; }), groups = {};
+    real.forEach(function (s) { (groups[s.why] = groups[s.why] || []).push(s); });
+    var guess = Rg.bills.some(function (b) { return b._guess; });
+    st.innerHTML = '<b>' + esc(t('g2.regok', { n: Rg.bills.length, r: Rg.read, f: ST.regName })) + '</b>' +
+      (real.length ? ' ' + esc(t('g2.regsk', { n: real.length })) : '') + (Rg.left ? ' ' + esc(t('g2.tleft', { n: Rg.left })) : '') +
+      (guess ? '<br><span class="soft">' + esc(t('g2.guess')) + '</span>' : '') +
+      (Rg.sheets && Rg.sheets.length ? ' <button type="button" class="btn sm" data-do="cols">' + esc(t('g2.cols')) + '</button>' : '') + ' <button type="button" class="btn sm" data-do="clrreg">' + esc(t('g2.clear')) + '</button>' +
+      (real.length ? '<details class="g2-sk"><summary>' + esc(t('g2.regsk2')) + '</summary><ul>' + Object.keys(groups).map(function (w) {
+        var g = groups[w]; return '<li><b>' + esc(t(WHY[w] || 'g2.sk.empty')) + '</b> (' + g.length + '): ' + esc(g.slice(0, 8).map(function (s) { return t('g2.sk.row', { s: s.sheet, r: s.row }) + (s.txt ? ' ' + s.txt : ''); }).join('; ')) + (g.length > 8 ? ' …' : '') + '</li>';
+      }).join('') + '</ul></details>' : '');
+    var cb = $('#g2-cols'); if (cb) cb.hidden = true;
+    if (!$('#g2-from').value && Rg.bills.length) { var ds = Rg.bills.map(function (b) { return b.date; }).filter(Boolean).sort(); $('#g2-from').value = ds[0] || ''; $('#g2-to').value = ds[ds.length - 1] || ''; }
+    draw();
+  }
+  /* the Columns box: which column of the sheet is which; remembered for the next file with the same headings */
+  function colsBox() {
+    var box = $('#g2-cols'), Rg = ST.reg, book = ST.regBook; if (!box || !book) return;
+    var sh = (Rg.sheets && Rg.sheets[0]) || null, name = sh ? sh.name : (Rg.unknown[0] && Rg.unknown[0].name) || book[0].name, rows = (book.filter(function (b) { return b.name === name; })[0] || book[0]).rows;
+    var hr = ST.force[name] ? ST.force[name].row : sh ? sh.row : 0, heads = (rows[hr] || []), map = (ST.force[name] && ST.force[name].map) || (sh && sh.map) || {};
+    var opt = function (f) { return '<option value="">—</option>' + heads.map(function (h, i) { var s = String(h == null ? '' : h).trim(); return s ? '<option value="' + i + '"' + (map[f] === i ? ' selected' : '') + '>' + esc(s.slice(0, 60)) + '</option>' : ''; }).join(''); };
+    box.innerHTML = '<h3>' + esc(t('g2.cols.t', { s: name })) + '</h3><p class="soft">' + esc(t('g2.cols.h')) + '</p>' +
+      (book.length > 1 ? '<div class="f"><label>' + esc(t('g2.cols.sheet')) + '<select data-colsheet>' + book.map(function (b) { return '<option' + (b.name === name ? ' selected' : '') + '>' + esc(b.name) + '</option>'; }).join('') + '</select></label></div>' : '') +
+      '<div class="f"><label>' + esc(t('g2.cols.row')) + '<input type="number" min="1" max="40" value="' + (hr + 1) + '" data-colrow></label></div><div class="g2-colgrid">' +
+      C.FIELDS.map(function (F) { return '<label>' + esc(t('g2.f.' + F.k)) + (F.need ? ' *' : '') + '<select data-colf="' + F.k + '">' + opt(F.k) + '</select></label>'; }).join('') +
+      '</div><p class="g2-acts"><button type="button" class="btn primary" data-do="colsok" data-sheet="' + esc(name) + '">' + esc(t('g2.cols.ok')) + '</button><button type="button" class="btn" data-do="colsno">' + esc(t('g2.cols.no')) + '</button></p><p class="soft">' + esc(t('g2.cols.need')) + '</p>';
+    box.hidden = false; box.dataset.sheet = name;
+  }
+  function colsSave(name) {
+    var box = $('#g2-cols'), row = Math.max(0, (+$('[data-colrow]', box).value || 1) - 1), map = {};
+    $$('[data-colf]', box).forEach(function (s) { if (s.value !== '') map[s.dataset.colf] = +s.value; });
+    if (!('gstin' in map) || !('no' in map)) { NS.toast(t('g2.cols.need'), 'bad'); return; }
+    var rows = (ST.regBook.filter(function (b) { return b.name === name; })[0] || ST.regBook[0]).rows, sg = C.sig(rows[row] || []);
+    ST.force = {}; ST.force[name] = { row: row, map: map, sig: sg };
+    layouts().then(function (L) { L[sg] = { row: row, map: map, at: Date.now() }; var ks = Object.keys(L); if (ks.length > 50) delete L[ks.sort(function (a, b) { return (L[a].at || 0) - (L[b].at || 0); })[0]]; return NSStore.meta('g2layouts', L); }).catch(function () {});
+    readReg();
+  }
+
+  /* ---------- the sample files ---------- */
+  function trySample() {
+    var S = C.sample();
+    clearAll(); ST.sample = true; ST.src = 'file'; srcRadios();
+    ST.files = [{ name: 'Sample GSTR-2B April 2026.json', data: C.read2b(S.twob) }];
+    ST.regBook = [{ name: 'Purchase register', rows: S.register }]; ST.regName = S.regName;
+    after2b('');
+    var dl = '<button type="button" class="btn sm" data-do="samdl">' + esc(t('g2.sam.dl')) + '</button>';
+    $('#g2-file-st').insertAdjacentHTML('beforeend', ' ' + dl);
+  }
+  function sampleFiles() {
+    var S = C.sample();
+    save(new Blob([JSON.stringify(S.twob, null, 1)], { type: 'application/json' }), 'Sample GSTR-2B April 2026.json');
+    setTimeout(function () { save(new Blob(['﻿' + C.csv(S.register)], { type: 'text/csv;charset=utf-8' }), S.regName); }, 600);
+  }
+  function clearAll() { ST.files = []; ST.reg = null; ST.regBook = null; ST.regName = ''; ST.sample = false; ST.force = {}; ST.more = {}; TWOB = null; $('#g2-file-st').textContent = t('g2.privacy'); if ($('#g2-reg-st')) $('#g2-reg-st').textContent = t('g2.regh0'); var cb = $('#g2-cols'); if (cb) cb.hidden = true; }
+
+  /* ---------- where the purchase bills come from ---------- */
+  function srcRadios() {
+    var n = nsbizCount(), w = $('#g2-srcw');
+    if (w) w.hidden = !n;
+    $$('input[name="g2-src"]').forEach(function (r) { r.checked = r.value === ST.src; });
+    if ($('#g2-regbox')) { $('#g2-regbox').hidden = ST.src !== 'file'; $('#g2-nsbox').hidden = ST.src !== 'nsbiz'; }
+    $$('[data-nsonly]').forEach(function (e) { e.hidden = ST.src !== 'nsbiz'; });
+  }
+  function stepState() {
+    var a = $('#g2-step1'), b = $('#g2-step2');
+    if (a) a.classList.toggle('done', !!TWOB); if (b) b.classList.toggle('done', ST.src === 'nsbiz' ? nsbizBills().length > 0 : !!(ST.reg && ST.reg.bills.length));
+  }
+  function fillBiz() {
+    var seen = {}, bl = [];
+    BIZ.concat(DOCS.filter(function (d) { return d.type === 'pbill'; }).map(function (d) { return d.seller; })).forEach(function (s) { var k = key(s && s.name); if (k && !seen[k]) { seen[k] = 1; bl.push([k, s.name + (s.gstin ? ' (' + s.gstin + ')' : '')]); } });
+    var cur = $('#g2-biz').value;
+    $('#g2-biz').innerHTML = bl.length ? bl.map(function (b) { return '<option value="' + esc(b[0]) + '">' + esc(b[1]) + '</option>'; }).join('') : '<option value="">' + esc(t('g3.nobiz')) + '</option>';
+    if (cur && seen[cur]) $('#g2-biz').value = cur;
+    $('#g2-status').textContent = nsbizCount() ? t('g2.loaded', { n: nsbizCount() }) : t('g2.loaded0');
+    srcRadios();
+  }
+  function wireDrop(id, fn) {
+    var drop = $(id); if (!drop) return;
     ['dragover', 'dragenter'].forEach(function (e) { drop.addEventListener(e, function (ev) { ev.preventDefault(); drop.classList.add('over'); }); });
     ['dragleave', 'drop'].forEach(function (e) { drop.addEventListener(e, function () { drop.classList.remove('over'); }); });
-    drop.addEventListener('drop', function (ev) { ev.preventDefault(); if (ev.dataTransfer.files[0]) open(ev.dataTransfer.files[0]); });
-    root.addEventListener('change', function (e) { if (e.target.closest('.g1-ctl')) draw(); });
+    drop.addEventListener('drop', function (ev) { ev.preventDefault(); if (ev.dataTransfer.files.length) fn(ev.dataTransfer.files); });
+  }
+  function start() {
+    var rg = $('[data-do="reg"]'); if (rg && !$('[data-do="g2tpl"]')) rg.insertAdjacentHTML('afterend', ' <button type="button" class="btn" data-do="g2tpl" data-ic="xls" data-nsonly title="Fills the official GSTR-2 Excel template of the Returns Offline Tool (gst.gov.in) from your purchase bills of these dates and saves it as a new file">Fill the GSTR-2 template (Excel)</button> <button type="button" class="btn sm" data-do="g2own" data-noic data-nsonly title="Choose a newer Returns Offline Tool download from gst.gov.in">Change template file</button><span class="soft xl-tpl" data-tpl="gstr2"></span> <button type="button" class="btn" data-do="ims" data-ic="xls" title="Choose your IMS Offline Tool file after loading the records downloaded from the IMS dashboard: NSBiz suggests Accepted or Pending for each supplier document from your purchase bills">Suggest IMS actions (Excel)</button>'); showTpl();
+    document.addEventListener('ns-lang', function () { fillBiz(); if (TWOB) after2b(''); if (ST.reg) regDone(); else draw(); });   /* the language pack can arrive after the first drawing */
+    NSStore.ready().then(function () { return Promise.all([NSStore.list('doc'), NSStore.list('biz'), NSStore.list('party').catch(function () { return []; })]); }).then(function (x) {
+      DOCS = x[0] || []; BIZ = x[1] || []; PARTIES = x[2] || [];
+      fillBiz();
+      if (!$('#g2-from').value && !TWOB) { var d = new Date(); d.setDate(1); d.setMonth(d.getMonth() - 1); var p = ('0' + (d.getMonth() + 1)).slice(-2) + d.getFullYear(), r0 = C.range([p]); $('#g2-from').value = r0[0]; $('#g2-to').value = r0[1]; }
+      draw();
+    }).catch(function () { $('#g2-status').textContent = t('g1.fail'); });
+    $('#g2-file').addEventListener('change', function () { if (this.files.length) open2b(this.files); this.value = ''; });
+    if ($('#g2-regf')) $('#g2-regf').addEventListener('change', function () { if (this.files[0]) openReg(this.files[0]); this.value = ''; });
+    wireDrop('#g2-drop', open2b); wireDrop('#g2-regdrop', function (f) { openReg(f[0]); });
+    root.addEventListener('change', function (e) {
+      var s = e.target;
+      if (s.name === 'g2-src') { ST.src = s.value; srcRadios(); draw(); return; }
+      if (s.matches('[data-colsheet]')) { ST.force = {}; var nm = s.value, bk = ST.regBook.filter(function (b) { return b.name === nm; })[0]; var L0 = bk ? C.layout(bk.rows, LAY) : null; ST.force[nm] = L0 ? { row: L0.row, map: L0.map } : { row: 0, map: {} }; ST.reg.sheets = [{ name: nm, row: ST.force[nm].row, map: ST.force[nm].map }]; colsBox(); return; }
+      if (s.matches('[data-colrow]')) { var nm2 = $('#g2-cols').dataset.sheet; ST.force[nm2] = { row: Math.max(0, (+s.value || 1) - 1), map: {} }; ST.reg.sheets = [{ name: nm2, row: ST.force[nm2].row, map: {} }]; colsBox(); ST.force = {}; return; }
+      if (s.closest('.g1-ctl') || s.id === 'g2-biz') { ST.more = {}; draw(); }
+    });
     root.addEventListener('click', function (e) {
       var b = e.target.closest('button'); if (!b) return;
+      var d = b.dataset.do;
       if (b.dataset.csv) csv(b.dataset.csv);
+      else if (b.dataset.xl) xl(b.dataset.xl);
+      else if (b.dataset.more) { ST.more[b.dataset.more] = 1; draw(); }
+      else if (b.dataset.fu) fuAct(b.dataset.fu, +b.dataset.i);
       else if (b.dataset.add2b && R) addBill(R.only2b[+b.dataset.add2b], b);
-      else if (b.dataset.do === 'reg') register();
-      else if (b.dataset.do === 'g2tpl') fillG2Tpl(false);
-      else if (b.dataset.do === 'g2own') fillG2Tpl(true);
-      else if (b.dataset.do === 'ims') imsUtil();
-      else if (b.dataset.do === 'print') window.print();
-      else if (b.dataset.do === 'share' && R) NS.sharePdf([$('#g2-out')], 'GSTR-2B match ' + (TWOB.period || ''), 'a4', 'GSTR-2B match', 'GSTR-2B match');
+      else if (d === 'report' && REP) xlOf(REP.sheets, fname(t('g2.x.file'), 'xlsx'));
+      else if (d === 'reg') register();
+      else if (d === 'g2tpl') { if (ST.src !== 'nsbiz') NS.toast(t('g2.nsonly'), 'bad'); else fillG2Tpl(false); }
+      else if (d === 'g2own') fillG2Tpl(true);
+      else if (d === 'ims') imsUtil();
+      else if (d === 'sample') trySample();
+      else if (d === 'samdl') sampleFiles();
+      else if (d === 'savens') saveToNsbiz();
+      else if (d === 'cols') colsBox();
+      else if (d === 'colsok') colsSave(b.dataset.sheet);
+      else if (d === 'colsno') { $('#g2-cols').hidden = true; }
+      else if (d === 'clr2b') { ST.files = []; if (ST.sample) clearAll(); after2b(''); }
+      else if (d === 'clrreg') { ST.reg = null; ST.regBook = null; ST.regName = ''; if (ST.sample) clearAll(); $('#g2-reg-st').textContent = t('g2.regh0'); draw(); }
+      else if (d === 'print') window.print();
+      else if (d === 'share' && R) NS.sharePdf([$('#g2-out')], 'GSTR-2B match ' + perText(), 'a4', 'GSTR-2B match', 'GSTR-2B match');
     });
   }
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start); else start();
