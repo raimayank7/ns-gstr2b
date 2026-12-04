@@ -506,12 +506,17 @@
   function start() {
     var rg = $('[data-do="reg"]'); if (rg && !$('[data-do="g2tpl"]')) rg.insertAdjacentHTML('afterend', ' <button type="button" class="btn" data-do="g2tpl" data-ic="xls" data-nsonly title="Fills the official GSTR-2 Excel template of the Returns Offline Tool (gst.gov.in) from your purchase bills of these dates and saves it as a new file">Fill the GSTR-2 template (Excel)</button> <button type="button" class="btn sm" data-do="g2own" data-noic data-nsonly title="Choose a newer Returns Offline Tool download from gst.gov.in">Change template file</button><span class="soft xl-tpl" data-tpl="gstr2"></span> <button type="button" class="btn" data-do="ims" data-ic="xls" title="Choose your IMS Offline Tool file after loading the records downloaded from the IMS dashboard: NSBiz suggests Accepted or Pending for each supplier document from your purchase bills">Suggest IMS actions (Excel)</button>'); showTpl();
     document.addEventListener('ns-lang', function () { fillBiz(); if (TWOB) after2b(''); if (ST.reg) regDone(); else draw(); });   /* the language pack can arrive after the first drawing */
+    function readAll() {
     NSStore.ready().then(function () { return Promise.all([NSStore.list('doc'), NSStore.list('biz'), NSStore.list('party').catch(function () { return []; })]); }).then(function (x) {
       DOCS = x[0] || []; BIZ = x[1] || []; PARTIES = x[2] || [];
       fillBiz();
       if (!$('#g2-from').value && !TWOB) { var d = new Date(); d.setDate(1); d.setMonth(d.getMonth() - 1); var p = ('0' + (d.getMonth() + 1)).slice(-2) + d.getFullYear(), r0 = C.range([p]); $('#g2-from').value = r0[0]; $('#g2-to').value = r0[1]; }
       draw();
     }).catch(function () { $('#g2-status').textContent = t('g1.fail'); });
+    }
+    readAll();
+    /* the data home can answer after the page gave up waiting (big books, several NSBiz screens open): read again when it does (owner 4 Dec 2026) */
+    document.addEventListener('ns-data', function () { if (!DOCS.length) readAll(); });
     $('#g2-file').addEventListener('change', function () { if (this.files.length) open2b(this.files); this.value = ''; });
     if ($('#g2-regf')) $('#g2-regf').addEventListener('change', function () { if (this.files[0]) openReg(this.files[0]); this.value = ''; });
     wireDrop('#g2-drop', open2b); wireDrop('#g2-regdrop', function (f) { openReg(f[0]); });
