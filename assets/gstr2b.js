@@ -21,6 +21,10 @@
 
   var DOCS = [], BIZ = [], PARTIES = [], TWOB = null, R = null;
   var ST = { files: [], reg: null, regName: '', regBook: null, src: 'file', more: {}, sample: false, force: {} };   /* files: [{ name, data }] of 2B */
+  var PAIRS = {};   /* lines joined by hand ("Use this match"): data home meta 'g2pairs' { 2B line key: bill key } (NSG2.pairKey) */
+  var UNDO = null;   /* the last suggestion tapped: { text, fn } for the Undo line */
+  function loadPairs() { return NSStore.meta('g2pairs').then(function (m) { PAIRS = m && typeof m === 'object' ? m : {}; }, function () { PAIRS = {}; }); }
+  function savePairs() { return ST.sample ? Promise.resolve() : NSStore.meta('g2pairs', PAIRS).catch(function () {}); }
   var LAY = null;   /* remembered register layouts: data home meta 'g2layouts' { sig: { row, map, at } } */
   function layouts() {   /* never wait long for the data home: without it the headings alone are used */
     if (LAY) return Promise.resolve(LAY);
@@ -39,7 +43,7 @@
   }
   function nsbizCount() { return DOCS.filter(function (d) { return d.type === 'pbill' && !d.cancelled; }).length; }
   function books() { return ST.src === 'nsbiz' ? nsbizBills() : ST.reg ? ST.reg.bills : []; }
-  function opts() { return { tol: num($('#g2-tol').value), numdiff: $('#g2-nd').checked, cess: !$('#g2-nocess').checked, from: $('#g2-from').value, to: $('#g2-to').value }; }
+  function opts() { return { tol: num($('#g2-tol').value), numdiff: $('#g2-nd').checked, cess: !$('#g2-nocess').checked, from: $('#g2-from').value, to: $('#g2-to').value, pairs: PAIRS }; }
   function inRange(d) { var f = $('#g2-from').value, to = $('#g2-to').value; return (!f || d >= f) && (!to || d <= to); }
   function tax(x) { return R && R.tax ? R.tax(x) : r2(Math.abs(x.igst) + Math.abs(x.cgst) + Math.abs(x.sgst) + Math.abs(x.cess || 0)); }
 
@@ -54,6 +58,41 @@
         (rows.length < items.length ? '<p><button type="button" class="btn sm" data-more="' + id + '">' + esc(t('g2.more', { n: items.length - rows.length })) + '</button></p>' : '') : '') + '</section>';
   }
   var REP = null;
+  /* "probably this bill": the person's tap joins a 2B line with a bill (kept in the data home) or writes the 2B number into the
+     NSBiz purchase bill; both can be undone from the line above the lists. Nothing changes without a tap. */
+  function canFix(p) { return ST.src === 'nsbiz' && p.b && p.b.id && nkey(p.b.no) !== nkey(p.x.no) && DOCS.some(function (d) { return d.id === p.b.id; }); }
+  function unpairAct(arr, id) { return arr.some(function (p) { return p.byYou; }) ? function (p, i) { return p.byYou ? '<button type="button" class="btn sm" data-unpair="' + id + ':' + i + '">' + esc(t('g2.sg.unpair')) + '</button>' : ''; } : null; }
+  function undoLine() { return UNDO ? '<p class="callout g2-undo gt-noprint" role="status">' + esc(UNDO.text) + ' <button type="button" class="btn sm" data-do="sgundo">' + esc(t('g2.sg.undo')) + '</button></p>' : ''; }
+  function usePair(p) {
+    var xk = C.pairKey(p.x), had = PAIRS[xk];
+    PAIRS[xk] = C.pairKey(p.b); savePairs();
+    UNDO = { text: t('g2.sg.used', { a: p.x.no, b: p.b.no }), fn: function () { if (had == null) delete PAIRS[xk]; else PAIRS[xk] = had; savePairs(); } };
+    draw();
+  }
+  function unpair(p) {
+    var xk = C.pairKey(p.x), had = PAIRS[xk]; if (had == null) return;
+    delete PAIRS[xk]; savePairs();
+    UNDO = { text: t('g2.sg.unpaired', { a: p.x.no }), fn: function () { PAIRS[xk] = had; savePairs(); } };
+    draw();
+  }
+  function fixNo(p, btn) {
+    var d = DOCS.filter(function (z) { return z.id === p.b.id; })[0]; if (!d) return;
+    var old = d.no, rec = JSON.parse(JSON.stringify(d)); rec.no = p.x.no;
+    btn.disabled = true;
+    NSStore.put('doc', rec).then(function (sv) {
+      DOCS[DOCS.indexOf(d)] = sv || rec;
+      UNDO = { text: t('g2.sg.fixed', { a: old, b: p.x.no }), fn: function () {
+        var cur = DOCS.filter(function (z) { return z.id === p.b.id; })[0]; if (!cur) return;
+        var back = JSON.parse(JSON.stringify(cur)); back.no = old;
+        return NSStore.put('doc', back).then(function (s2) { DOCS[DOCS.indexOf(cur)] = s2 || back; });
+      } };
+      draw();
+    }, function (err) { btn.disabled = false; NS.toast(err.message, 'bad'); });
+  }
+  function undoLast() {
+    var u = UNDO; if (!u) return; UNDO = null;
+    Promise.resolve(u.fn()).then(function () { NS.toast(t('g2.sg.undone')); draw(); }, function (e) { NS.toast((e && e.message) || String(e), 'bad'); draw(); });
+  }
   function why(p) { return (p.why || []).map(function (w) { return t('g2.why.' + w); }).join(', '); }
   function draw() {
     stepState();
@@ -74,11 +113,14 @@
       (ST.src === 'nsbiz' && TWOB.gstin && me && me.gstin && g15(me.gstin) !== g15(TWOB.gstin) ? '<p class="callout">' + esc(t('g2.w.gstin', { a: TWOB.gstin, b: me.gstin })) + '</p>' : '') +
       '<div class="g2-acts gt-noprint"><button type="button" class="btn primary" data-do="report" data-ic="xls">' + esc(t('g2.rep')) + '</button><button type="button" class="btn" data-do="print">' + esc(t('g1.print')) + '</button><button type="button" class="btn" data-do="share">' + esc(t('g1.share')) + '</button>' +
       (ST.src === 'file' && !ST.sample && ST.reg && ST.reg.bills.length ? '<button type="button" class="btn" data-do="savens">' + esc(t('g2.savens')) + '</button>' : '') + '</div>' +
-      list('diff', r.diff, PH.concat([t('g2.c.why')]), function (p) { return pair(p).concat([why(p)]); }) +
+      undoLine() +
+      list('diff', r.diff, PH.concat([t('g2.c.why')]), function (p) { return pair(p).concat([why(p) + (p.byYou ? ' · ' + t('g2.sg.mine') : '')]); }, unpairAct(r.diff, 'diff')) +
+      list('sugg', r.sugg, PH.concat([t('g2.c.why')]), function (p) { return pair(p).concat([why(p)]); }, function (p, i) {
+        return '<button type="button" class="btn sm primary" data-sguse="' + i + '">' + esc(t('g2.sg.use')) + '</button>' + (canFix(p) ? ' <button type="button" class="btn sm" data-sgfix="sugg:' + i + '">' + esc(t('g2.sg.fix')) + '</button>' : ''); }) +
       list('only2b', r.only2b, H, one, ST.src === 'nsbiz' ? function (x, i) { return x.kind === 'dn' ? '' : '<button type="button" class="btn sm" data-add2b="' + i + '">' + esc(t('uf.add2b')) + '</button>'; } : null) +
       list('onlybooks', r.onlybooks, H, one) + list('nofile', r.nofile, [t('g2.c.sup'), 'GSTIN', t('g2.c.bills'), t('g2.c.tax')], function (s) { return [s.name, s.gstin, String(s.n), s.tax]; }) +
       follow(r) +
-      list('numdiff', r.numdiff, PH, pair) + list('noitc', r.noitc, H.concat([t('g2.c.rsn')]), function (x) { return one(x).concat([x.rsn || '—']); }) + list('ok', r.ok, PH, pair);
+      list('numdiff', r.numdiff, PH, pair, ST.src === 'nsbiz' ? function (p, i) { return canFix(p) ? '<button type="button" class="btn sm" data-sgfix="numdiff:' + i + '">' + esc(t('g2.sg.fix')) + '</button>' : ''; } : null) + list('noitc', r.noitc, H.concat([t('g2.c.rsn')]), function (x) { return one(x).concat([x.rsn || '—']); }) + list('ok', r.ok, PH, function (p) { var c = pair(p); if (p.byYou) c[0] += ' · ' + t('g2.sg.mine'); return c; }, unpairAct(r.ok, 'ok'));
     $('#g2-out').innerHTML = h;
     var off = $('#g2-off'); if (off) off.innerHTML = official(r);
     $('#g2-files').hidden = false;
@@ -507,7 +549,7 @@
     var rg = $('[data-do="reg"]'); if (rg && !$('[data-do="g2tpl"]')) rg.insertAdjacentHTML('afterend', ' <button type="button" class="btn" data-do="g2tpl" data-ic="xls" data-nsonly title="Fills the official GSTR-2 Excel template of the Returns Offline Tool (gst.gov.in) from your purchase bills of these dates and saves it as a new file">Fill the GSTR-2 template (Excel)</button> <button type="button" class="btn sm" data-do="g2own" data-noic data-nsonly title="Choose a newer Returns Offline Tool download from gst.gov.in">Change template file</button><span class="soft xl-tpl" data-tpl="gstr2"></span> <button type="button" class="btn" data-do="ims" data-ic="xls" title="Choose your IMS Offline Tool file after loading the records downloaded from the IMS dashboard: NSBiz suggests Accepted or Pending for each supplier document from your purchase bills">Suggest IMS actions (Excel)</button>'); showTpl();
     document.addEventListener('ns-lang', function () { fillBiz(); if (TWOB) after2b(''); if (ST.reg) regDone(); else draw(); });   /* the language pack can arrive after the first drawing */
     function readAll() {
-    NSStore.ready().then(function () { return Promise.all([NSStore.list('doc'), NSStore.list('biz'), NSStore.list('party').catch(function () { return []; })]); }).then(function (x) {
+    NSStore.ready().then(function () { return Promise.all([NSStore.list('doc'), NSStore.list('biz'), NSStore.list('party').catch(function () { return []; }), loadPairs()]); }).then(function (x) {
       DOCS = x[0] || []; BIZ = x[1] || []; PARTIES = x[2] || [];
       fillBiz();
       if (!$('#g2-from').value && !TWOB) { var d = new Date(); d.setDate(1); d.setMonth(d.getMonth() - 1); var p = ('0' + (d.getMonth() + 1)).slice(-2) + d.getFullYear(), r0 = C.range([p]); $('#g2-from').value = r0[0]; $('#g2-to').value = r0[1]; }
@@ -535,6 +577,10 @@
       else if (b.dataset.more) { ST.more[b.dataset.more] = 1; draw(); }
       else if (b.dataset.fu) fuAct(b.dataset.fu, +b.dataset.i);
       else if (b.dataset.add2b && R) addBill(R.only2b[+b.dataset.add2b], b);
+      else if (b.dataset.sguse && R) usePair(R.sugg[+b.dataset.sguse]);
+      else if (b.dataset.sgfix && R) { var sf = b.dataset.sgfix.split(':'); fixNo(R[sf[0]][+sf[1]], b); }
+      else if (b.dataset.unpair && R) { var up = b.dataset.unpair.split(':'); unpair(R[up[0]][+up[1]]); }
+      else if (d === 'sgundo') undoLast();
       else if (d === 'report' && REP) xlOf(REP.sheets, fname(t('g2.x.file'), 'xlsx'));
       else if (d === 'reg') register();
       else if (d === 'g2tpl') { if (ST.src !== 'nsbiz') NS.toast(t('g2.nsonly'), 'bad'); else fillG2Tpl(false); }
